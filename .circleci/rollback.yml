@@ -1,0 +1,85 @@
+version: 2.1
+
+orbs:
+  go: circleci/go@3.0.3
+  aws-cli: circleci/aws-cli@4.1.0
+
+commands:
+  aws-setup:
+    steps:
+      - aws-cli/setup:
+          aws_access_key_id: AWS_ACCESS_KEY_ID
+          aws_secret_access_key: AWS_SECRET_ACCESS_KEY
+          region: AWS_REGION
+
+executors:
+  go_executor:
+    docker:
+      - image: cimg/go:1.25
+    working_directory: ~/project
+
+jobs:
+  deploy-production-rollback:
+    executor: go_executor
+    environment:
+      COMPONENT_NAME: "<< pipeline.parameters.component_name >>"
+      ENVIRONMENT_NAME: "<< pipeline.parameters.environment_name >>"
+      NAMESPACE: "<< pipeline.parameters.namespace >>"
+      TARGET_VERSION: "<< pipeline.parameters.target_version >>"
+    steps:
+      - checkout
+      - attach_workspace:
+          at: .
+      - aws-setup
+      - go/with-cache:
+          steps:
+            - run: task mod-download
+      - run:
+          name: Plan rollback
+          command: |
+            circleci run release plan deploy-production-rollback \
+              --environment-name=${ENVIRONMENT_NAME} \
+              --namespace=${NAMESPACE} \
+              --component-name=${COMPONENT_NAME} \
+              --target-version=${TARGET_VERSION} \
+              --rollback
+      - run:
+          name: Perform rollback
+          command: |
+            # TODO: add rollback logic using ${TARGET_VERSION}
+      - run:
+          name: Update deployment status to failed
+          command: circleci run release update deploy-production-rollback --status=FAILED
+          when: on_fail
+  cancel-deploy-production-rollback:
+    docker:
+      - image: cimg/base:stable
+    steps:
+      - run:
+          name: Update planned release to CANCELED
+          command: |
+            circleci run release update deploy-production-rollback \
+              --status=CANCELED
+  deploy-production-rollback-release:
+    type: release
+    plan_name: deploy-production-rollback
+    validation:
+      enabled: true
+
+workflows:
+  rollback:
+    jobs:
+      - deploy-production-rollback:
+          filters:
+            branches:
+              only: main
+      - deploy-production-rollback-release:
+          requires:
+            - deploy-production-rollback
+          filters:
+            branches:
+              only: main
+      - cancel-deploy-production-rollback:
+          requires:
+            - deploy-production-rollback
+          when: on_fail
